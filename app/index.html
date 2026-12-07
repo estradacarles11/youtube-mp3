@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube → MP3</title>
+<style>
+  :root { --bg:#fff; --card:#f4f5f7; --text:#1b1d21; --muted:#6b7280; --accent:#2563eb; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; --line:#d9dce1; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --card:#1e2127; --text:#e6e8eb; --muted:#9aa1ab; --accent:#5b8def; --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; --line:#323741; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 16px; }
+  form, .job { background:var(--card); border-radius:10px; padding:14px; margin-bottom:12px; }
+  input[type=url], select { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); font:inherit; }
+  .row { display:flex; gap:10px; margin-top:10px; align-items:center; flex-wrap:wrap; }
+  .row label { color:var(--muted); font-size:.9rem; display:flex; gap:6px; align-items:center; }
+  .row select { width:auto; }
+  button { padding:8px 14px; border:0; border-radius:6px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--muted); border:1px solid var(--line); padding:4px 10px; font-size:.85rem; }
+  .spacer { flex:1; }
+  .err { color:var(--bad); margin-top:8px; min-height:1em; font-size:.9rem; }
+  .head { display:flex; justify-content:space-between; align-items:center; margin:20px 0 10px; }
+  .head h2 { font-size:1rem; margin:0; }
+  .top { display:flex; gap:8px; align-items:center; }
+  .url { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; font-size:.9rem; color:var(--muted); }
+  .badge { font-size:.75rem; padding:2px 8px; border-radius:99px; border:1px solid currentColor; white-space:nowrap; }
+  .running{color:var(--accent)} .completed{color:var(--ok)} .completed_with_errors,.interrupted,.cancelled{color:var(--warn)} .failed{color:var(--bad)} .queued{color:var(--muted)}
+  .bar { height:6px; background:var(--line); border-radius:3px; margin:10px 0 6px; overflow:hidden; }
+  .bar > div { height:100%; background:var(--accent); transition:width .3s; }
+  .meta { color:var(--muted); font-size:.85rem; display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .cur { font-size:.9rem; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  pre { margin:10px 0 0; max-height:220px; overflow:auto; font-size:.75rem; background:var(--bg); padding:8px; border-radius:6px; white-space:pre-wrap; word-break:break-all; }
+  .empty { color:var(--muted); text-align:center; padding:24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>YouTube → MP3</h1>
+  <form id="f">
+    <input type="url" id="url" placeholder="Paste a YouTube playlist or video URL" required>
+    <div class="row">
+      <label>Quality
+        <select id="quality">
+          <option value="128">128 kbps</option>
+          <option value="192" selected>192 kbps</option>
+          <option value="256">256 kbps</option>
+          <option value="320">320 kbps</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="force"> Re-download tracks already fetched</label>
+      <span class="spacer"></span>
+      <button type="submit">Download</button>
+    </div>
+    <div class="err" id="err"></div>
+  </form>
+
+  <div class="head"><h2>Jobs</h2><button class="ghost" id="clear">Clear finished</button></div>
+  <div id="jobs"></div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const showLog = new Set();
+const ACTIVE = ["queued", "running"];
+
+async function api(path, opt) {
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+function card(j) {
+  const c = el("div", "job");
+  const top = el("div", "top");
+  top.append(el("div", "url", j.url), el("span", "badge " + j.status, j.status.replace(/_/g, " ")));
+  c.append(top);
+
+  if (j.status === "running") {
+    const pct = j.percent || 0;
+    const bar = el("div", "bar"); const fill = el("div"); fill.style.width = pct + "%"; bar.append(fill);
+    c.append(bar);
+    if (j.current) c.append(el("div", "cur", (j.total ? `[${j.index}/${j.total}] ` : "") + j.current + ` — ${pct}%`));
+  }
+
+  const meta = el("div", "meta");
+  meta.append(el("span", null, `${j.done} downloaded`), el("span", null, `${j.skipped} skipped`),
+              el("span", null, `${j.errors} errors`), el("span", null, `${j.quality} kbps`), el("span", "spacer"));
+  const lb = el("button", "ghost", showLog.has(j.id) ? "Hide log" : "Log");
+  lb.onclick = () => { showLog.has(j.id) ? showLog.delete(j.id) : showLog.add(j.id); refresh(); };
+  meta.append(lb);
+  if (ACTIVE.includes(j.status)) {
+    const cb = el("button", "ghost", "Cancel");
+    cb.onclick = async () => { await api(`/api/jobs/${j.id}/cancel`, { method: "POST" }); refresh(); };
+    meta.append(cb);
+  }
+  c.append(meta);
+
+  if (showLog.has(j.id)) {
+    const pre = el("pre", null, j.log.join("\n") || "(empty)");
+    c.append(pre); pre.scrollTop = pre.scrollHeight;
+  }
+  return c;
+}
+
+async function refresh() {
+  try {
+    const list = await api("/api/jobs");
+    const box = $("#jobs");
+    const keep = box.querySelector("pre"), scroll = keep ? keep.scrollTop : 0;
+    box.replaceChildren(...(list.length ? list.map(card) : [el("div", "empty", "No jobs yet.")]));
+    const pre = box.querySelector("pre"); if (pre && keep && scroll < keep.scrollHeight - keep.clientHeight - 5) pre.scrollTop = scroll;
+  } catch (e) { /* transient */ }
+}
+
+$("#f").addEventListener("submit", async ev => {
+  ev.preventDefault(); $("#err").textContent = "";
+  try {
+    await api("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("#url").value, quality: +$("#quality").value, force: $("#force").checked }) });
+    $("#url").value = ""; refresh();
+  } catch (e) { $("#err").textContent = e.message; }
+});
+$("#clear").onclick = async () => { await api("/api/jobs/clear", { method: "POST" }); refresh(); };
+
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>
