@@ -9,10 +9,14 @@ services:
       - "8080:8080"
     environment:
       - TZ=${TZ:-UTC}
-      - UMASK=002                 # files group-writable so Jellyfin/SMB users can manage them
-      - BASIC_AUTH_USER=${BASIC_AUTH_USER:-}   # optional: set both to require a login
+      - UMASK=002 # files group-writable so Jellyfin/SMB users can manage them
+      - BASIC_AUTH_USER=${BASIC_AUTH_USER:-} # optional: set both to require a login
       - BASIC_AUTH_PASS=${BASIC_AUTH_PASS:-}
-      - CONCURRENT_JOBS=${CONCURRENT_JOBS:-1}   # optional: number of concurrent downloads
+      # --- performance ---
+      - DOWNLOAD_SLOTS=${DOWNLOAD_SLOTS:-2} # simultaneous YouTube downloads (1-4). Keep low to avoid rate limits
+      - TRANSCODE_SLOTS=${TRANSCODE_SLOTS:-4} # simultaneous ffmpeg conversions (default: CPU threads - 2)
+      - TRANSCODE_NICE=${TRANSCODE_NICE:-10} # ffmpeg priority, 0-19; higher = lets Jellyfin & others win
+      - CONCURRENT_JOBS=${CONCURRENT_JOBS:-1} # how many playlists are processed at the same time
     volumes:
-      - /volume1/music:/music     # <-- CHANGE: your shared music folder (the one Jellyfin reads)
-      - ./config:/config          # download archive + job history
+      - /volume1/music:/music # <-- CHANGE: your shared music folder (the one Jellyfin reads)
+      - ./config:/config # download archive + job history

@@ -32,6 +32,8 @@
   .bar > div { height:100%; background:var(--accent); transition:width .3s; }
   .meta { color:var(--muted); font-size:.85rem; display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
   .cur { font-size:.9rem; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .active { margin-top:6px; font-size:.85rem; color:var(--muted); }
+  .active div { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   pre { margin:10px 0 0; max-height:220px; overflow:auto; font-size:.75rem; background:var(--bg); padding:8px; border-radius:6px; white-space:pre-wrap; word-break:break-all; }
   .empty { color:var(--muted); text-align:center; padding:24px; }
 </style>
@@ -79,15 +81,23 @@ function card(j) {
   top.append(el("div", "url", j.url), el("span", "badge " + j.status, j.status.replace(/_/g, " ")));
   c.append(top);
 
+  const act = j.active || [];
   if (j.status === "running") {
-    const pct = j.percent || 0;
-    const bar = el("div", "bar"); const fill = el("div"); fill.style.width = pct + "%"; bar.append(fill);
+    const bar = el("div", "bar"); const fill = el("div"); fill.style.width = (j.percent || 0) + "%"; bar.append(fill);
     c.append(bar);
-    if (j.current) c.append(el("div", "cur", (j.total ? `[${j.index}/${j.total}] ` : "") + j.current + ` — ${pct}%`));
+    const fin = j.done + j.skipped + j.errors;
+    c.append(el("div", "cur", `${fin} / ${j.total || "?"} tracks — ${j.percent || 0}%`));
+    if (act.length) {
+      const box = el("div", "active");
+      const icon = { downloading: "↓", converting: "⚙", waiting: "…" };
+      act.slice(0, 8).forEach(a => box.append(el("div", null, `${icon[a.stage] || "•"} ${a.name}`)));
+      if (act.length > 8) box.append(el("div", null, `+${act.length - 8} more`));
+      c.append(box);
+    }
   }
 
   const meta = el("div", "meta");
-  meta.append(el("span", null, `${j.done} downloaded`), el("span", null, `${j.skipped} skipped`),
+  meta.append(el("span", null, `${j.done} saved`), el("span", null, `${j.skipped} skipped`),
               el("span", null, `${j.errors} errors`), el("span", null, `${j.quality} kbps`), el("span", "spacer"));
   const lb = el("button", "ghost", showLog.has(j.id) ? "Hide log" : "Log");
   lb.onclick = () => { showLog.has(j.id) ? showLog.delete(j.id) : showLog.add(j.id); refresh(); };

@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.12-slim
 
 # ffmpeg: MP3 conversion + tagging. deno: JS runtime recent yt-dlp versions need for YouTube.
 RUN apt-get update \
@@ -15,6 +15,7 @@ RUN chmod -R a+rX /app
 
 ENV MUSIC_DIR=/music \
     CONFIG_DIR=/config \
+    TEMP_DIR=/tmp/yt-mp3-work \
     HOME=/tmp \
     PYTHONUNBUFFERED=1
 

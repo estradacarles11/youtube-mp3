@@ -1,29 +1,53 @@
-"""YouTube playlist -> MP3 web service (yt-dlp), with Jellyfin-friendly naming.
+"""YouTube playlist -> MP3 web service (yt-dlp + ffmpeg), with Jellyfin-friendly naming.
 
 Output layout:  /music/<Artist>/<Artist> - <Title> (<Year>).mp3
 Artist/title/year are also written as ID3 tags.
+
+Pipeline (per playlist):
+    list tracks -> [download pool: DOWNLOAD_SLOTS at a time, rate-limit friendly]
+                -> [transcode pool: TRANSCODE_SLOTS ffmpeg processes in parallel]
+                -> /music
+A bounded buffer stops downloads from running far ahead of conversion.
 """
 import hmac
 import json
 import os
 import queue
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
 from flask import Flask, Response, jsonify, request, send_from_directory
-from yt_dlp.postprocessor.common import PostProcessor
-from yt_dlp.utils import DownloadCancelled
+from yt_dlp.utils import DownloadCancelled, sanitize_filename
+
+
+def env_int(name, default, lo, hi):
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
 
 MUSIC_DIR = Path(os.environ.get("MUSIC_DIR", "/music"))
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
+TEMP_ROOT = Path(os.environ.get("TEMP_DIR", "/tmp/yt-mp3-work"))
+CACHE_DIR = CONFIG_DIR / "cache"
 AUTH_USER = os.environ.get("BASIC_AUTH_USER", "")
 AUTH_PASS = os.environ.get("BASIC_AUTH_PASS", "")
-WORKERS = int(os.environ.get("CONCURRENT_JOBS", "2"))
+
+DOWNLOAD_SLOTS = env_int("DOWNLOAD_SLOTS", 2, 1, 4)        # simultaneous YouTube downloads
+TRANSCODE_SLOTS = env_int("TRANSCODE_SLOTS", max(1, (os.cpu_count() or 2) - 2), 1, 16)
+TRANSCODE_NICE = env_int("TRANSCODE_NICE", 10, 0, 19)       # ffmpeg priority (higher = politer)
+CONCURRENT_JOBS = env_int("CONCURRENT_JOBS", 1, 1, 4)
+
 ALLOWED_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
                  "music.youtube.com", "youtu.be"}
 MAX_JOBS = 50
@@ -31,10 +55,8 @@ MAX_LOG = 200
 FINISHED = {"completed", "completed_with_errors", "failed", "cancelled", "interrupted"}
 
 os.umask(int(os.environ.get("UMASK", "002"), 8))
-MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-
-OUTTMPL = str(MUSIC_DIR / "%(jf_artist)s" / "%(jf_artist)s - %(jf_title)s%(jf_year|)s.%(ext)s")
+for d in (MUSIC_DIR, CONFIG_DIR, CACHE_DIR, TEMP_ROOT):
+    d.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------- metadata cleanup
 NOISE = re.compile(
@@ -48,38 +70,69 @@ def clean_artist(s):
     return s.strip()
 
 
-class CleanMetadataPP(PostProcessor):
-    """Derive artist / title / year before the filename is computed."""
+def derive_tags(info):
+    """Return (artist, title, year) from a yt-dlp info dict."""
+    artist = ""
+    for key in ("artist", "creator", "channel", "uploader"):
+        artist = clean_artist(info.get(key) or "")
+        if artist:
+            break
+    artist = artist or "Unknown Artist"
 
-    def run(self, info):
-        artist = ""
-        for key in ("artist", "creator", "channel", "uploader"):
-            artist = clean_artist(info.get(key) or "")
-            if artist:
-                break
-        artist = artist or "Unknown Artist"
+    title = info.get("track")
+    if not title:
+        title = NOISE.sub("", info.get("title") or "").strip() or "Unknown Title"
+        m = re.match(r"^(.+?)\s+[-–—]\s+(.+)$", title)
+        if m:
+            left, right = m.group(1).strip(), m.group(2).strip()
+            if not info.get("artist") or left.lower() == artist.lower():
+                artist, title = left, right
 
-        title = info.get("track")
-        if not title:
-            title = NOISE.sub("", info.get("title") or "").strip() or "Unknown Title"
-            m = re.match(r"^(.+?)\s+[-–—]\s+(.+)$", title)
-            if m:
-                left, right = m.group(1).strip(), m.group(2).strip()
-                if not info.get("artist") or left.lower() == artist.lower():
-                    artist, title = left, right
+    year = str(info.get("release_year") or (info.get("release_date") or "")[:4]
+               or (info.get("upload_date") or "")[:4])
+    year = year if re.fullmatch(r"\d{4}", year) else ""
+    return artist, title, year
 
-        year = str(info.get("release_year") or (info.get("release_date") or "")[:4]
-                   or (info.get("upload_date") or "")[:4])
-        year = year if re.fullmatch(r"\d{4}", year) else ""
 
-        info["jf_artist"], info["jf_title"] = artist, title
-        info["jf_year"] = f" ({year})" if year else ""
-        # tags written by FFmpegMetadata
-        info["artist"], info["album_artist"], info["track"] = artist, artist, title
-        if year and not info.get("release_date"):
-            info["release_date"] = f"{year}0101"
-        return [], info
+def _clip(s, nbytes):
+    return s.encode()[:nbytes].decode(errors="ignore")
 
+
+def target_path(artist, title, year):
+    a = _clip(sanitize_filename(artist).strip(" ."), 80) or "Unknown Artist"
+    t = _clip(sanitize_filename(title).strip(" ."), 150) or "Unknown Title"
+    suffix = f" ({year})" if year else ""
+    return MUSIC_DIR / a / f"{a} - {t}{suffix}.mp3"
+
+
+# ---------------------------------------------------------------- download archive
+class Archive:
+    """Same file format as yt-dlp's --download-archive ("youtube <id>")."""
+
+    def __init__(self, path):
+        self.path, self.lock, self.ids = path, threading.Lock(), set()
+        try:
+            for line in path.read_text().splitlines():
+                parts = line.split()
+                if len(parts) == 2:
+                    self.ids.add(parts[1])
+        except OSError:
+            pass
+
+    def has(self, vid):
+        with self.lock:
+            return vid in self.ids
+
+    def add(self, vid):
+        with self.lock:
+            if vid in self.ids:
+                return
+            self.ids.add(vid)
+            with open(self.path, "a") as f:
+                f.write(f"youtube {vid}\n")
+
+
+archive = Archive(CONFIG_DIR / "archive.txt")
 
 # ---------------------------------------------------------------- job store
 jobs, order = {}, []
@@ -101,6 +154,8 @@ def load():
         for j in json.loads(JOBS_FILE.read_text()):
             if j["status"] in ("queued", "running"):
                 j["status"] = "interrupted"
+            j["active"] = {}
+            j.setdefault("total", 0)
             jobs[j["id"]] = j
             order.append(j["id"])
     except (OSError, ValueError, KeyError):
@@ -115,77 +170,185 @@ def log(job, msg):
 
 def view(job):
     with lock:
-        return {**job, "log": list(job["log"])}
+        return {**job, "log": list(job["log"]), "active": list(job["active"].values())}
 
 
-# ---------------------------------------------------------------- download worker
-def run_job(job):
-    class Logger:
-        def debug(self, m):
-            if m.startswith("[debug]"):
-                return
-            if "has already been recorded in the archive" in m:
-                job["skipped"] += 1
-            log(job, m)
+def bump(job, key):
+    with lock:
+        job[key] += 1
+        finished = job["done"] + job["skipped"] + job["errors"]
+        job["percent"] = round(finished / job["total"] * 100) if job["total"] else 0
 
-        def warning(self, m):
-            log(job, "WARN: " + m)
 
-        def error(self, m):
-            job["errors"] += 1
-            log(job, "ERROR: " + m)
+def set_active(job, vid, name, stage):
+    with lock:
+        job["active"][vid] = {"name": name, "stage": stage}
 
-    def progress(d):
+
+def clear_active(job, vid):
+    with lock:
+        job["active"].pop(vid, None)
+
+
+# ---------------------------------------------------------------- pipeline
+dl_sem = threading.BoundedSemaphore(DOWNLOAD_SLOTS)          # global download cap
+tc_pool = ThreadPoolExecutor(TRANSCODE_SLOTS, thread_name_prefix="transcode")
+
+
+class JobLogger:
+    def __init__(self, job):
+        self.job = job
+
+    def debug(self, m):
+        pass
+
+    def warning(self, m):
+        log(self.job, "WARN: " + m)
+
+    def error(self, m):
+        log(self.job, "ERROR: " + m)
+
+
+def list_entries(job):
+    opts = {"extract_flat": "in_playlist", "ignoreerrors": True, "quiet": True,
+            "no_warnings": True, "skip_download": True, "cachedir": str(CACHE_DIR),
+            "logger": JobLogger(job)}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(job["url"], download=False)
+    if not info:
+        raise RuntimeError("Could not read this URL (private, deleted or blocked?).")
+    raw = info.get("entries")
+    entries, seen = [], set()
+    for e in (raw if raw is not None else [info]):
+        if not e or not e.get("id") or e["id"] in seen or e.get("ie_key") not in (None, "Youtube"):
+            continue
+        seen.add(e["id"])
+        entries.append({"id": e["id"], "title": e.get("title") or e["id"]})
+    return entries
+
+
+def download_audio(job, vid, workdir):
+    """Download the best audio stream (no conversion). Returns (info, path)."""
+    def hook(_d):
         if job["cancel"]:
             raise DownloadCancelled("cancelled")
-        info = d.get("info_dict") or {}
-        name = " - ".join(x for x in (info.get("jf_artist"),
-                                      info.get("jf_title") or info.get("title")) if x)
-        job["current"] = name
-        job["index"] = info.get("playlist_index") or job["index"]
-        job["total"] = info.get("n_entries") or info.get("playlist_count") or job["total"]
-        tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-        if tot and d.get("downloaded_bytes"):
-            job["percent"] = round(d["downloaded_bytes"] / tot * 100)
 
-    def pp_hook(d):
-        if d.get("status") == "finished" and d.get("postprocessor") == "FFmpegExtractAudio":
-            job["done"] += 1
+    opts = {"format": "bestaudio/best", "outtmpl": str(workdir / "%(id)s.%(ext)s"),
+            "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True,
+            "retries": 5, "cachedir": str(CACHE_DIR), "progress_hooks": [hook],
+            "logger": JobLogger(job)}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
+    return info, Path(info["requested_downloads"][0]["filepath"])
 
-    opts = {
-        "format": "bestaudio/best",
-        "outtmpl": OUTTMPL,
-        "postprocessors": [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-             "preferredquality": str(job["quality"])},
-            {"key": "FFmpegMetadata", "add_metadata": True},
-        ],
-        "ignoreerrors": True,
-        "retries": 5,
-        "windowsfilenames": True,
-        "cachedir": False,
-        "noprogress": True,
-        "logger": Logger(),
-        "progress_hooks": [progress],
-        "postprocessor_hooks": [pp_hook],
-    }
-    if not job["force"]:
-        opts["download_archive"] = str(CONFIG_DIR / "archive.txt")
 
+def transcode_task(job, vid, src, artist, title, year, buffer_sem):
+    part = None
+    try:
+        if job["cancel"]:
+            return
+        set_active(job, vid, f"{artist} - {title}", "converting")
+        dest = target_path(artist, title, year)
+        if dest.exists() and not job["force"]:
+            archive.add(vid)
+            log(job, f"Skipped (file exists): {dest.relative_to(MUSIC_DIR)}")
+            bump(job, "skipped")
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-threads", "1", "-i", str(src), "-vn", "-map", "0:a:0", "-map_metadata", "-1",
+               "-codec:a", "libmp3lame", "-b:a", f"{job['quality']}k", "-id3v2_version", "3",
+               "-metadata", f"title={title}", "-metadata", f"artist={artist}",
+               "-metadata", f"album_artist={artist}"]
+        if year:
+            cmd += ["-metadata", f"date={year}"]
+        cmd += ["-f", "mp3", str(part)]
+        if TRANSCODE_NICE:
+            cmd = ["nice", "-n", str(TRANSCODE_NICE)] + cmd
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not part.exists():
+            last = (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1]
+            raise RuntimeError(last)
+        os.replace(part, dest)
+        archive.add(vid)
+        log(job, f"Saved: {dest.relative_to(MUSIC_DIR)}")
+        bump(job, "done")
+    except Exception as e:  # noqa: BLE001
+        log(job, f"ERROR converting {artist} - {title}: {e}")
+        bump(job, "errors")
+        if part:
+            part.unlink(missing_ok=True)
+    finally:
+        src.unlink(missing_ok=True)
+        clear_active(job, vid)
+        buffer_sem.release()
+
+
+def process_entry(job, entry, workdir, buffer_sem):
+    """Download stage for one track. Returns the transcode future, or None."""
+    vid = entry["id"]
+    if job["cancel"]:
+        return None
+    if not job["force"] and archive.has(vid):
+        log(job, f"Skipped (already downloaded): {entry['title']}")
+        bump(job, "skipped")
+        return None
+    buffer_sem.acquire()  # backpressure: don't run far ahead of the converters
+    handed_off = False
+    try:
+        set_active(job, vid, entry["title"], "downloading")
+        with dl_sem:
+            if job["cancel"]:
+                return None
+            info, src = download_audio(job, vid, workdir)
+        artist, title, year = derive_tags(info)
+        set_active(job, vid, f"{artist} - {title}", "waiting")
+        fut = tc_pool.submit(transcode_task, job, vid, src, artist, title, year, buffer_sem)
+        handed_off = True
+        return fut
+    except DownloadCancelled:
+        return None
+    except Exception as e:  # noqa: BLE001
+        if not job["cancel"]:
+            log(job, f"ERROR downloading {entry['title']}: {e}")
+            bump(job, "errors")
+        return None
+    finally:
+        if not handed_off:
+            clear_active(job, vid)
+            buffer_sem.release()
+
+
+def run_job(job):
     job["status"], job["started"] = "running", time.time()
     save()
+    workdir = TEMP_ROOT / job["id"]
+    workdir.mkdir(parents=True, exist_ok=True)
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.add_post_processor(CleanMetadataPP(ydl), when="pre_process")
-            ydl.download([job["url"]])
+        entries = list_entries(job)
+        with lock:
+            job["total"] = len(entries)
+        log(job, f"Found {len(entries)} track(s) — {DOWNLOAD_SLOTS} download(s) and "
+                 f"{TRANSCODE_SLOTS} conversion(s) in parallel.")
+        buffer_sem = threading.BoundedSemaphore(TRANSCODE_SLOTS * 2)
+        with ThreadPoolExecutor(DOWNLOAD_SLOTS, thread_name_prefix="download") as dl_pool:
+            futures = [dl_pool.submit(process_entry, job, e, workdir, buffer_sem)
+                       for e in entries]
+            transcodes = [f.result() for f in futures]
+        for t in transcodes:
+            if t:
+                t.result()
         job["status"] = ("cancelled" if job["cancel"] else
                          "completed" if job["errors"] == 0 else "completed_with_errors")
-    except DownloadCancelled:
-        job["status"] = "cancelled"
     except Exception as e:  # noqa: BLE001
         log(job, f"FAILED: {e}")
         job["status"] = "failed"
-    job["current"], job["percent"], job["finished"] = "", 0, time.time()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    with lock:
+        job["active"] = {}
+        job["finished"] = time.time()
     save()
 
 
@@ -197,8 +360,7 @@ def worker():
 
 
 load()
-
-for _ in range(WORKERS):
+for _ in range(CONCURRENT_JOBS):
     threading.Thread(target=worker, daemon=True).start()
 
 # ---------------------------------------------------------------- web
@@ -246,8 +408,8 @@ def add_job():
     job = {"id": uuid.uuid4().hex[:10], "url": url, "quality": quality,
            "force": bool(body.get("force")), "status": "queued", "cancel": False,
            "created": time.time(), "started": None, "finished": None,
-           "current": "", "index": 0, "total": 0, "percent": 0,
-           "done": 0, "skipped": 0, "errors": 0, "log": []}
+           "total": 0, "percent": 0, "done": 0, "skipped": 0, "errors": 0,
+           "active": {}, "log": []}
     with lock:
         jobs[job["id"]] = job
         order.append(job["id"])
