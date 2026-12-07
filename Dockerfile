@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 # ffmpeg: MP3 conversion + tagging. deno: JS runtime recent yt-dlp versions need for YouTube.
 RUN apt-get update \
